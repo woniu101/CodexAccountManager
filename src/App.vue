@@ -38,6 +38,10 @@ let feedbackTimer: number | undefined;
 let modeTransition = 0;
 let appliedExpandedHeight = 0;
 let refreshTimer: number | undefined;
+let resetCheckTimer: number | undefined;
+let autoRefreshFailures = 0;
+let autoRefreshInFlight = false;
+const refreshBackoffMinutes = [2, 5, 10, 30];
 const unlisteners: UnlistenFn[] = [];
 let dragStart: {
   pointerId: number;
@@ -69,10 +73,16 @@ const statusMessage = computed(() => (
   || (!settingsOpen.value ? refreshStatus.value : undefined)
 ));
 const statusTone = computed<"error" | "switching" | "info">(() => store.error ? "error" : store.switchingId ? "switching" : "info");
-const hasPanelNotice = computed(() => Boolean(statusMessage.value || store.login.status === "duplicate" || store.login.status === "failed"));
+const hasPanelNotice = computed(() => Boolean(
+  store.reauthTarget
+  || store.reauthReady
+  || statusMessage.value
+  || store.login.status === "duplicate"
+  || store.login.status === "failed",
+));
 const expandedSurfaceHeight = computed(() => {
   if (pendingSwitch.value || pendingDelete.value) return 224;
-  if (settingsOpen.value) return 318 + (hasPanelNotice.value ? 32 : 0);
+  if (settingsOpen.value) return 342 + (hasPanelNotice.value ? 32 : 0);
   if (!store.accounts.length) return 230;
   const otherRows = Math.min(Math.max(store.accounts.length - 1, 0), 2);
   return 52 + 80 + 80 * otherRows + (hasPanelNotice.value ? 32 : 0);
@@ -142,7 +152,9 @@ async function setMode(nextMode: WindowMode, force = false, refreshPlacement = f
   }
   if (nextMode === "expanded") {
     const cacheAge = Date.now() / 1000 - (store.refreshedAt ?? 0);
-    if (cacheAge > 60 && !store.loading) void store.load();
+    if (settings.value.refreshIntervalMinutes !== null && cacheAge > 60 && !store.loading) {
+      void store.load();
+    }
   }
 }
 
@@ -263,24 +275,91 @@ async function addAccount() {
   await setMode("expanded", mode.value === "expanded");
   await store.startAddAccount();
 }
+async function reauthAccount(account: ManagedAccount) {
+  settingsOpen.value = false;
+  await nextTick();
+  await setMode("expanded", mode.value === "expanded");
+  await store.startReauth(account);
+  await nextTick();
+  await setMode("expanded", true);
+}
+async function dismissReauth() {
+  store.dismissReauth();
+  await nextTick();
+  await setMode("expanded", true);
+}
+async function switchReauthenticated(account: ManagedAccount) {
+  store.dismissReauth();
+  await nextTick();
+  await setMode("expanded", true);
+  const switched = await store.switchTo(account);
+  if (switched) autoRefreshFailures = 0;
+  scheduleRefresh();
+}
 async function showSettings() {
   settingsOpen.value = !settingsOpen.value;
   await nextTick();
   await setMode("expanded", mode.value === "expanded");
 }
-function scheduleRefresh() {
+function refreshIsBlocked() {
+  return Boolean(
+    store.loading
+    || store.switchingId
+    || store.addingAccount
+    || store.cancellingLogin
+    || store.login.status !== "idle"
+    || savingSettings.value,
+  );
+}
+
+function scheduleRefresh(delayMs?: number) {
   window.clearTimeout(refreshTimer);
-  refreshTimer = window.setTimeout(() => {
-    void (async () => {
-      await store.load();
-      scheduleRefresh();
-    })();
-  }, settings.value.refreshIntervalMinutes * 60 * 1000);
+  const interval = settings.value.refreshIntervalMinutes;
+  if (interval === null) return;
+  const backoff = autoRefreshFailures > 0
+    ? refreshBackoffMinutes[Math.min(autoRefreshFailures - 1, refreshBackoffMinutes.length - 1)]
+    : interval;
+  const nextMinutes = Math.max(interval, backoff);
+  refreshTimer = window.setTimeout(
+    () => void runScheduledRefresh(),
+    delayMs ?? nextMinutes * 60 * 1000,
+  );
+}
+
+async function runScheduledRefresh() {
+  if (settings.value.refreshIntervalMinutes === null || autoRefreshInFlight) return;
+  if (refreshIsBlocked()) {
+    scheduleRefresh(30_000);
+    return;
+  }
+  autoRefreshInFlight = true;
+  window.clearTimeout(refreshTimer);
+  try {
+    const succeeded = await store.load();
+    autoRefreshFailures = succeeded ? 0 : autoRefreshFailures + 1;
+  } finally {
+    autoRefreshInFlight = false;
+    scheduleRefresh();
+  }
+}
+
+function refreshExpiredQuotaIfNeeded() {
+  if (settings.value.refreshIntervalMinutes === null || refreshIsBlocked() || autoRefreshInFlight) return;
+  const now = Math.floor(Date.now() / 1000);
+  const hasExpiredQuota = store.accounts.some((account) => (
+    [account.fiveHour, account.weekly].some((quota) => (
+      quota?.resetsAt !== undefined
+      && quota.resetsAt <= now
+      && (account.lastUpdatedAt ?? 0) < quota.resetsAt
+    ))
+  ));
+  if (hasExpiredQuota) void runScheduledRefresh();
 }
 async function updateSettings(next: UserSettings) {
   savingSettings.value = true;
   try {
     settings.value = await invoke<UserSettings>("update_settings", { settings: next });
+    autoRefreshFailures = 0;
     if (settings.value.rememberPosition) {
       await invoke("save_window_position", {
         mode: mode.value,
@@ -300,8 +379,9 @@ async function updateSettings(next: UserSettings) {
 }
 async function refreshAccounts() {
   refreshStatus.value = "正在刷新全部账号…";
-  await store.load(true);
-  refreshStatus.value = store.error ? "刷新失败，请查看提示" : "刚刚完成刷新";
+  const succeeded = await store.load(true);
+  autoRefreshFailures = succeeded ? 0 : autoRefreshFailures + 1;
+  refreshStatus.value = succeeded ? "刚刚完成刷新" : "刷新失败，请查看提示";
   scheduleRefresh();
   window.clearTimeout(feedbackTimer);
   feedbackTimer = window.setTimeout(() => { refreshStatus.value = undefined; }, 1800);
@@ -323,6 +403,8 @@ async function confirmSwitch() {
   await nextTick();
   await setMode("expanded", true);
   await store.switchTo(account);
+  autoRefreshFailures = 0;
+  scheduleRefresh();
 }
 async function requestDelete(account: ManagedAccount) {
   pendingDelete.value = account;
@@ -339,6 +421,8 @@ async function confirmDelete() {
   if (!account) return;
   pendingDelete.value = undefined;
   await store.removeAccount(account);
+  autoRefreshFailures = 0;
+  scheduleRefresh();
   await nextTick();
   await setMode("expanded", true);
 }
@@ -363,8 +447,10 @@ onMounted(async () => {
   }
   await setMode("idle", true, true);
   await getCurrentWindow().show();
-  await store.load();
+  const initialLoadSucceeded = await store.load();
+  autoRefreshFailures = initialLoadSucceeded ? 0 : 1;
   scheduleRefresh();
+  resetCheckTimer = window.setInterval(refreshExpiredQuotaIfNeeded, 60_000);
   unlisteners.push(await listen("refresh-requested", () => void refreshAccounts()));
   unlisteners.push(await listen("add-account-requested", () => void addAccount()));
   unlisteners.push(await listen("settings-requested", () => {
@@ -398,10 +484,12 @@ watch(() => store.notice, (notice) => {
 });
 watch(() => store.login.status, (status) => {
   if (status === "failed") void setMode("expanded", true);
+  if (status === "idle" && !refreshIsBlocked()) scheduleRefresh();
 });
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKeydown);
   window.clearTimeout(refreshTimer);
+  window.clearInterval(resetCheckTimer);
   window.clearTimeout(surfaceTimer);
   window.clearTimeout(feedbackTimer);
   cancelHoverTimer();
@@ -440,6 +528,7 @@ onBeforeUnmount(() => {
         :account="store.current"
         :loading="store.loading"
         :horizontal="placement.horizontal"
+        @reauth="reauthAccount"
       />
       <AccountPanel
         :accounts="store.accounts"
@@ -453,6 +542,8 @@ onBeforeUnmount(() => {
         :status-message="statusMessage"
         :status-tone="statusTone"
         :login="store.login"
+        :reauth-target="store.reauthTarget"
+        :reauth-ready="store.reauthReady"
         :adding-account="store.addingAccount"
         :cancelling-login="store.cancellingLogin"
         :horizontal="placement.horizontal"
@@ -461,6 +552,9 @@ onBeforeUnmount(() => {
         @settings="showSettings"
         @import-current="store.importCurrent()"
         @switch="switchAccount"
+        @reauth="reauthAccount"
+        @dismiss-reauth="dismissReauth"
+        @switch-reauthenticated="switchReauthenticated"
         @remove="requestDelete"
         @update-settings="updateSettings"
         @refresh="refreshAccounts"

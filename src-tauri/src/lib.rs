@@ -19,6 +19,7 @@ pub struct PendingLogin {
     auth_url: String,
     login_id: String,
     started_at: Instant,
+    expected_account_id: Option<String>,
     completed_account: Option<models::ManagedAccount>,
     completed_auth: Option<Vec<u8>>,
 }

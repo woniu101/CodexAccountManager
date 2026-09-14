@@ -1,6 +1,6 @@
 [package]
 name = "codex-account-manager"
-version = "0.1.0"
+version = "0.1.1"
 description = "A lightweight Codex usage monitor and account switcher for Windows"
 authors = ["woniu101"]
 license = "MIT"

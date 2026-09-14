@@ -38,7 +38,9 @@ pub fn update_user_settings(mut settings: UserSettings) -> Result<UserSettings, 
 }
 
 fn normalize(settings: &mut UserSettings) {
-    settings.refresh_interval_minutes = settings.refresh_interval_minutes.clamp(1, 60);
+    if let Some(minutes) = settings.refresh_interval_minutes.as_mut() {
+        *minutes = (*minutes).clamp(1, 60);
+    }
 }
 
 pub fn save_window_position_at(
@@ -162,18 +164,25 @@ mod tests {
     #[test]
     fn refresh_interval_is_kept_in_safe_range() {
         let mut low = UserSettings {
-            refresh_interval_minutes: 0,
+            refresh_interval_minutes: Some(0),
             ..UserSettings::default()
         };
         normalize(&mut low);
-        assert_eq!(low.refresh_interval_minutes, 1);
+        assert_eq!(low.refresh_interval_minutes, Some(1));
 
         let mut high = UserSettings {
-            refresh_interval_minutes: 120,
+            refresh_interval_minutes: Some(120),
             ..UserSettings::default()
         };
         normalize(&mut high);
-        assert_eq!(high.refresh_interval_minutes, 60);
+        assert_eq!(high.refresh_interval_minutes, Some(60));
+
+        let mut manual = UserSettings {
+            refresh_interval_minutes: None,
+            ..UserSettings::default()
+        };
+        normalize(&mut manual);
+        assert_eq!(manual.refresh_interval_minutes, None);
     }
 
     #[test]

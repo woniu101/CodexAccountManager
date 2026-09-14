@@ -16,6 +16,8 @@ const props = defineProps<{
   statusMessage?: string;
   statusTone?: "error" | "switching" | "info";
   login: LoginProgress;
+  reauthTarget?: ManagedAccount;
+  reauthReady?: ManagedAccount;
   addingAccount: boolean;
   cancellingLogin: boolean;
   horizontal: WindowPlacement["horizontal"];
@@ -26,6 +28,9 @@ const emit = defineEmits<{
   settings: [];
   importCurrent: [];
   switch: [account: ManagedAccount];
+  reauth: [account: ManagedAccount];
+  dismissReauth: [];
+  switchReauthenticated: [account: ManagedAccount];
   remove: [account: ManagedAccount];
   updateSettings: [settings: UserSettings];
   refresh: [];
@@ -34,16 +39,21 @@ const emit = defineEmits<{
 }>();
 
 const others = computed(() => props.accounts.filter((account) => !account.isActive));
+const noticeTone = computed(() => {
+  if (props.reauthReady) return "info";
+  if (props.reauthTarget) return props.login.status === "waiting" ? "switching" : "error";
+  return props.statusTone || (props.login.status === "failed" ? "error" : "info");
+});
 </script>
 
 <template>
   <section :class="['account-panel', `opens-${horizontal}`, `opens-${vertical}`]">
     <nav class="panel-actions">
       <button v-if="cancellingLogin" class="login-progress active" disabled>
-        <span class="spinner" /> 正在取消授权
+        <span class="spinner" /> {{ reauthTarget ? "正在取消重新登录" : "正在取消授权" }}
       </button>
       <button v-else-if="addingAccount" class="login-progress active" disabled>
-        <span class="spinner" /> 正在准备授权
+        <span class="spinner" /> {{ reauthTarget ? "正在准备重新登录" : "正在准备授权" }}
       </button>
       <button
         v-else-if="login.status === 'waiting'"
@@ -51,7 +61,7 @@ const others = computed(() => props.accounts.filter((account) => !account.isActi
         title="授权等待最多 5 分钟"
         @click.stop="emit('cancelLogin')"
       >
-        <span class="spinner" /> 等待授权 <em>取消</em>
+        <span class="spinner" /> {{ reauthTarget ? "等待重新登录" : "等待授权" }} <em>取消</em>
       </button>
       <button v-else :class="{ active: !settingsOpen }" @click.stop="emit('add')">
         <span class="action-icon">＋</span> 添加账号
@@ -63,11 +73,30 @@ const others = computed(() => props.accounts.filter((account) => !account.isActi
     </nav>
 
     <div
-      v-if="statusMessage || login.status === 'duplicate' || login.status === 'failed'"
-      :class="['panel-notice', statusTone || (login.status === 'failed' ? 'error' : 'info')]"
+      v-if="reauthReady || reauthTarget || statusMessage || login.status === 'duplicate' || login.status === 'failed'"
+      :class="['panel-notice', noticeTone]"
       :title="statusMessage"
     >
-      <template v-if="login.status === 'duplicate'">
+      <template v-if="reauthReady">
+        <span>{{ reauthReady.alias || reauthReady.email }} 登录状态已恢复</span>
+        <button class="primary-link" @click.stop="emit('switchReauthenticated', reauthReady)">立即切换</button>
+        <button @click.stop="emit('dismissReauth')">稍后</button>
+      </template>
+      <template v-else-if="reauthTarget && login.status === 'waiting'">
+        <span>请在浏览器登录 {{ reauthTarget.alias || reauthTarget.email }}</span>
+        <button @click.stop="emit('cancelLogin')">取消</button>
+      </template>
+      <template v-else-if="reauthTarget && login.status === 'failed'">
+        <span>{{ login.message }}</span>
+        <button class="primary-link" @click.stop="emit('reauth', reauthTarget)">重试</button>
+        <button @click.stop="emit('dismissReauth')">稍后</button>
+      </template>
+      <template v-else-if="reauthTarget">
+        <span>{{ reauthTarget.alias || reauthTarget.email }} 登录状态已失效</span>
+        <button class="primary-link" @click.stop="emit('reauth', reauthTarget)">重新登录</button>
+        <button @click.stop="emit('dismissReauth')">稍后</button>
+      </template>
+      <template v-else-if="login.status === 'duplicate'">
         <span>账号已存在，是否更新凭据？</span>
         <button @click.stop="emit('confirmDuplicate', true)">更新</button>
         <button @click.stop="emit('confirmDuplicate', false)">取消</button>
@@ -95,6 +124,7 @@ const others = computed(() => props.accounts.filter((account) => !account.isActi
           :switching="switchingId === account.id"
           :horizontal="horizontal"
           @switch="emit('switch', $event)"
+          @reauth="emit('reauth', $event)"
           @remove="emit('remove', $event)"
         />
       </div>
@@ -136,6 +166,8 @@ const others = computed(() => props.accounts.filter((account) => !account.isActi
 .panel-notice.error { color: #ffc7a3; background: rgba(93, 44, 36, .2); }
 .panel-notice.switching { color: #ffe1a0; background: rgba(102, 78, 24, .18); }
 .panel-notice button { flex: 0 0 auto; padding: 2px 5px; border: 0; color: #69c5ff; background: transparent; cursor: pointer; }
+.panel-notice button.primary-link { color: #6fe6ff; font-weight: 700; }
+.panel-notice button:hover { text-decoration: underline; }
 .accounts-body { position: relative; display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .accounts-body::before { content: ""; position: absolute; z-index: 2; left: 10px; right: 10px; top: 0; height: 1px; background: rgba(145, 161, 183, .24); pointer-events: none; }
 .account-panel.opens-down .accounts-body::before,

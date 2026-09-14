@@ -41,7 +41,7 @@ export interface WindowPlacement {
 export type ProcessState = "running" | "stopped" | "switching" | "error";
 
 export interface UserSettings {
-  refreshIntervalMinutes: number;
+  refreshIntervalMinutes: number | null;
   launchAtLogin: boolean;
   rememberPosition: boolean;
 }

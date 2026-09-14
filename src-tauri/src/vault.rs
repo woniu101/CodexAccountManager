@@ -160,22 +160,8 @@ pub fn refresh_all_accounts() -> Result<Vec<ManagedAccount>, String> {
                 views.push(account);
             }
             Err(message) => {
-                let mut cached = meta.cached.clone().unwrap_or_else(|| ManagedAccount {
-                    id: meta.id.clone(),
-                    email: meta.email.clone(),
-                    alias: meta.alias.clone(),
-                    plan_type: meta.plan_type.clone(),
-                    credential_state: "expired".to_string(),
-                    ..ManagedAccount::default()
-                });
-                cached.is_active = is_active;
-                let credential_path = app_data_dir()?.join(&meta.credential_file);
-                if !credential_path.exists() {
-                    cached.credential_state = "missing".to_string();
-                } else if message.contains("未登录") || message.contains("认证") {
-                    cached.credential_state = "expired".to_string();
-                }
-                cached.last_error = Some(message);
+                let cached = account_failure_view(meta, is_active, message)?;
+                meta.cached = Some(cached.clone());
                 views.push(cached);
             }
         }
@@ -183,6 +169,44 @@ pub fn refresh_all_accounts() -> Result<Vec<ManagedAccount>, String> {
     save_accounts(&metadata)?;
     views.sort_by_key(|account| !account.is_active);
     Ok(views)
+}
+
+pub fn validate_target_account(account_id: &str) -> Result<(), String> {
+    let mut accounts = load_accounts()?;
+    let index = accounts
+        .iter()
+        .position(|item| item.id == account_id)
+        .ok_or_else(|| "目标账号不存在".to_string())?;
+
+    match query_inactive(&mut accounts[index]) {
+        Ok(mut account) if account.id == account_id => {
+            account.is_active = false;
+            account.alias.clone_from(&accounts[index].alias);
+            account.last_error = None;
+            account.credential_state = "valid".to_string();
+            accounts[index].email.clone_from(&account.email);
+            accounts[index].plan_type.clone_from(&account.plan_type);
+            accounts[index].cached = Some(account);
+            save_accounts(&accounts)
+        }
+        Ok(_) => {
+            let message = "保存的凭据属于其他账号".to_string();
+            let cached = account_failure_view(&accounts[index], false, message.clone())?;
+            accounts[index].cached = Some(cached);
+            let _ = save_accounts(&accounts);
+            Err(format!(
+                "目标账号预检失败：{message}。请重新登录该账号以更新凭据"
+            ))
+        }
+        Err(error) => {
+            let cached = account_failure_view(&accounts[index], false, error.clone())?;
+            accounts[index].cached = Some(cached);
+            let _ = save_accounts(&accounts);
+            Err(format!(
+                "目标账号凭据不可用：{error}。请重新登录该账号以更新凭据"
+            ))
+        }
+    }
 }
 
 pub fn target_auth(account_id: &str) -> Result<Vec<u8>, String> {
@@ -316,21 +340,60 @@ fn query_inactive(meta: &mut AccountMeta) -> Result<ManagedAccount, String> {
     let auth = unprotect(&encrypted)?;
     let temporary = root.join("temp").join(Uuid::new_v4().to_string());
     fs::create_dir_all(&temporary).map_err(display_io("创建账号临时目录失败"))?;
-    write_and_flush(&temporary.join("auth.json"), &auth)?;
-    write_and_flush(
-        &temporary.join("config.toml"),
-        b"cli_auth_credentials_store = \"file\"\n",
-    )?;
-
-    let result = query_home(temporary.clone());
-    if result.is_ok()
-        && let Ok(updated) = fs::read(temporary.join("auth.json"))
-    {
-        let encrypted = protect(&updated)?;
-        write_and_flush(&root.join(&meta.credential_file), &encrypted)?;
-    }
+    let result = (|| {
+        write_and_flush(&temporary.join("auth.json"), &auth)?;
+        write_and_flush(
+            &temporary.join("config.toml"),
+            b"cli_auth_credentials_store = \"file\"\n",
+        )?;
+        let account = query_home(temporary.clone())?;
+        if let Ok(updated) = fs::read(temporary.join("auth.json")) {
+            let encrypted = protect(&updated)?;
+            write_and_flush(&root.join(&meta.credential_file), &encrypted)?;
+        }
+        Ok(account)
+    })();
     let _ = fs::remove_dir_all(&temporary);
     result
+}
+
+fn account_failure_view(
+    meta: &AccountMeta,
+    is_active: bool,
+    message: String,
+) -> Result<ManagedAccount, String> {
+    let mut cached = meta.cached.clone().unwrap_or_else(|| ManagedAccount {
+        id: meta.id.clone(),
+        email: meta.email.clone(),
+        alias: meta.alias.clone(),
+        plan_type: meta.plan_type.clone(),
+        credential_state: "expired".to_string(),
+        ..ManagedAccount::default()
+    });
+    cached.is_active = is_active;
+    let credential_path = app_data_dir()?.join(&meta.credential_file);
+    if !credential_path.exists() {
+        cached.credential_state = "missing".to_string();
+    } else if is_credential_error(&message) {
+        cached.credential_state = "expired".to_string();
+    }
+    cached.last_error = Some(message);
+    Ok(cached)
+}
+
+fn is_credential_error(message: &str) -> bool {
+    let normalized = message.to_ascii_lowercase();
+    [
+        "未登录",
+        "认证",
+        "unauthorized",
+        "authentication",
+        "invalid_grant",
+        "invalid token",
+        "401",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
 }
 
 fn read_account_id(path: &Path) -> Result<String, String> {
@@ -480,7 +543,7 @@ fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{protect, unprotect};
+    use super::{is_credential_error, protect, unprotect};
 
     #[test]
     fn dpapi_round_trip_uses_current_windows_user() {
@@ -491,6 +554,14 @@ mod tests {
             unprotect(&encrypted).expect("DPAPI decryption should succeed"),
             original
         );
+    }
+
+    #[test]
+    fn authentication_errors_are_distinguished_from_transient_failures() {
+        assert!(is_credential_error("Codex 当前未登录 ChatGPT 账号"));
+        assert!(is_credential_error("App Server returned 401 Unauthorized"));
+        assert!(is_credential_error("invalid_grant"));
+        assert!(!is_credential_error("App Server 请求超时：account/read"));
     }
 }
 

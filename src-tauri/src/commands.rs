@@ -1,6 +1,6 @@
 use crate::{
     AppState, PendingLogin,
-    app_server::{AppServerSession, current_codex_home},
+    app_server::{AppServerSession, current_codex_home, query_home},
     models::{DashboardState, LoginProgress, ManagedAccount, UserSettings, WindowPlacement},
     process_manager, settings, vault,
 };
@@ -46,7 +46,10 @@ pub async fn import_current_account(
 }
 
 #[tauri::command]
-pub async fn start_add_account(state: State<'_, AppState>) -> Result<LoginProgress, String> {
+pub async fn start_add_account(
+    expected_account_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<LoginProgress, String> {
     let mut pending = state.pending_login.lock().map_err(|_| "登录状态锁已损坏")?;
     if pending.is_some() {
         return Err("已有账号登录正在进行".to_string());
@@ -92,6 +95,7 @@ pub async fn start_add_account(state: State<'_, AppState>) -> Result<LoginProgre
         auth_url: auth_url.clone(),
         login_id,
         started_at: Instant::now(),
+        expected_account_id,
         completed_account: None,
         completed_auth: None,
     });
@@ -112,9 +116,14 @@ pub async fn poll_add_account(state: State<'_, AppState>) -> Result<LoginProgres
             json!({ "loginId": pending.login_id }),
             Duration::from_secs(3),
         );
+        let action = if pending.expected_account_id.is_some() {
+            "重新登录"
+        } else {
+            "添加账号"
+        };
         cleanup_pending(&mut guard);
         return Ok(LoginProgress::Failed {
-            message: "授权等待已超过 5 分钟，请重新添加账号".to_string(),
+            message: format!("授权等待已超过 5 分钟，请重试{action}"),
         });
     }
     if let Some(account) = pending.completed_account.as_ref() {
@@ -161,6 +170,17 @@ pub async fn poll_add_account(state: State<'_, AppState>) -> Result<LoginProgres
             return Ok(LoginProgress::Failed { message });
         }
     };
+    if pending
+        .expected_account_id
+        .as_deref()
+        .is_some_and(|expected| expected != account.id)
+    {
+        let actual = account.alias.as_deref().unwrap_or(&account.email);
+        cleanup_pending(&mut guard);
+        return Ok(LoginProgress::Failed {
+            message: format!("登录的是 {actual}，与要恢复的账号不一致，请换成目标账号后重试"),
+        });
+    }
     if duplicate {
         pending.completed_account = Some(account.clone());
         pending.completed_auth = Some(auth);
@@ -227,6 +247,8 @@ pub async fn switch_account(
     if process_manager::is_codex_cli_running()? {
         return Err("检测到正在运行的 Codex CLI；请先结束 CLI 任务再切换账号".to_string());
     }
+    let _ = window.emit("switch-progress", "正在验证目标凭据");
+    vault::validate_target_account(&account_id)?;
     let _ = window.emit("switch-progress", "正在准备目标账号");
     let target = vault::target_auth(&account_id)?;
     let _ = window.emit("switch-progress", "正在关闭 Codex Desktop");
@@ -267,15 +289,13 @@ pub async fn switch_account(
             rollback_switch(outgoing_auth.as_deref(), was_running);
             return Err(format!("Codex Desktop 启动失败，已恢复原账号：{error}"));
         }
-        thread::sleep(Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(800));
     }
     let _ = window.emit("switch-progress", "正在验证目标账号");
-    let verified = crate::app_server::query_home(current_codex_home()?)
-        .is_ok_and(|account| account.id == account_id);
-    if !verified {
+    if let Err(reason) = verify_live_account(&account_id) {
         rollback_switch(outgoing_auth.as_deref(), was_running);
         let _ = window.emit("switch-progress", "切换失败，已恢复原账号");
-        return Err("目标账号验证失败，已恢复原账号".to_string());
+        return Err(format!("目标账号验证失败，已恢复原账号：{reason}"));
     }
     vault::clear_switch_journal();
     let _ = window.emit("switch-progress", "账号切换完成");
@@ -316,6 +336,23 @@ fn rollback_switch(outgoing_auth: Option<&[u8]>, restart_codex: bool) {
         let _ = process_manager::start_codex_desktop();
     }
     vault::clear_switch_journal();
+}
+
+fn verify_live_account(account_id: &str) -> Result<(), String> {
+    let home = current_codex_home()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+
+    loop {
+        let reason = match query_home(home.clone()) {
+            Ok(account) if account.id == account_id => return Ok(()),
+            Ok(_) => "Codex Desktop 启动后的账号与目标账号不一致".to_string(),
+            Err(error) => error,
+        };
+        if Instant::now() >= deadline {
+            return Err(reason);
+        }
+        thread::sleep(Duration::from_millis(750));
+    }
 }
 
 #[tauri::command]

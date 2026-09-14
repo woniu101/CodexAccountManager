@@ -56,9 +56,9 @@ pub struct WindowPlacement {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct UserSettings {
-    pub refresh_interval_minutes: u64,
+    pub refresh_interval_minutes: Option<u64>,
     pub launch_at_login: bool,
     pub remember_position: bool,
 }
@@ -66,7 +66,7 @@ pub struct UserSettings {
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
-            refresh_interval_minutes: 5,
+            refresh_interval_minutes: Some(5),
             launch_at_login: false,
             remember_position: true,
         }
@@ -75,7 +75,7 @@ impl Default for UserSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::LoginProgress;
+    use super::{LoginProgress, UserSettings};
 
     #[test]
     fn login_url_is_serialized_for_the_typescript_client() {
@@ -86,5 +86,31 @@ mod tests {
         assert_eq!(value["status"], "waiting");
         assert_eq!(value["authUrl"], "https://example.test/login");
         assert!(value.get("auth_url").is_none());
+    }
+
+    #[test]
+    fn refresh_settings_accept_legacy_custom_and_manual_values() {
+        let legacy: UserSettings = serde_json::from_value(serde_json::json!({
+            "refreshIntervalMinutes": 10,
+            "launchAtLogin": false,
+            "rememberPosition": true
+        }))
+        .expect("legacy settings");
+        assert_eq!(legacy.refresh_interval_minutes, Some(10));
+
+        let manual: UserSettings = serde_json::from_value(serde_json::json!({
+            "refreshIntervalMinutes": null,
+            "launchAtLogin": false,
+            "rememberPosition": true
+        }))
+        .expect("manual settings");
+        assert_eq!(manual.refresh_interval_minutes, None);
+
+        let missing: UserSettings = serde_json::from_value(serde_json::json!({
+            "launchAtLogin": false,
+            "rememberPosition": true
+        }))
+        .expect("default settings");
+        assert_eq!(missing.refresh_interval_minutes, Some(5));
     }
 }
