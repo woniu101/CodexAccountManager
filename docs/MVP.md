@@ -2,7 +2,7 @@
 
 > 当前开发版本：0.1.1
 >
-> 状态：v0.1.1 Windows 便携版发布候选已完成
+> 状态：v0.1.1 Windows 便携版已发布
 >
 > 最后更新：2026-09-14
 
@@ -231,7 +231,7 @@ src-tauri/src/
 
 ## 发布清单
 
-v0.1.0 已发布至 [GitHub Releases](https://github.com/woniu101/CodexAccountManager/releases/tag/v0.1.0)。v0.1.1 发布候选已完成，以下未勾选项目作为后续补充验证保留。
+v0.1.0 与 [v0.1.1](https://github.com/woniu101/CodexAccountManager/releases/tag/v0.1.1) 均已发布至 GitHub Releases，以下未勾选项目作为后续补充验证保留。
 
 ### 仓库检查
 
@@ -240,7 +240,7 @@ v0.1.0 已发布至 [GitHub Releases](https://github.com/woniu101/CodexAccountMa
 - [x] 添加 MIT License。
 - [x] README 使用由 v0.1.1 三状态实机截图合成的脱敏展示图。
 - [x] 展示图账号已替换为演示数据，原始截图未包含可读的完整邮箱。
-- [x] 当前工作区及现有 4 个提交已完成高置信度凭据模式与敏感文件名扫描，未发现异常。
+- [x] 当前发布提交已完成高置信度凭据模式与敏感文件名扫描，未发现异常。
 - [x] `.gitignore` 已覆盖 `node_modules`、`dist`、缓存和 `src-tauri/target`。
 - [x] v0.1.1 开发版本已同步至 `package.json`、`package-lock.json`、`Cargo.toml`、`Cargo.lock` 和 `tauri.conf.json`。
 
@@ -250,7 +250,7 @@ v0.1.0 已发布至 [GitHub Releases](https://github.com/woniu101/CodexAccountMa
 - [x] `npm run build`（2026-09-14 已通过，v0.1.1）
 - [x] `cargo fmt --manifest-path src-tauri/Cargo.toml --check`（2026-09-14 已通过）
 - [x] `cargo test --manifest-path src-tauri/Cargo.toml`（2026-09-14：14 项通过）
-- [x] `npm run release`（2026-09-14 已生成 0.1.1 便携 EXE；0.1.0 发布构建记录保留在 GitHub Releases）
+- [x] `npm run release`（2026-09-14 已生成并发布 0.1.1 便携 EXE）
 - [x] 本机发行构建启动检查通过，包括经 Explorer 脱离父进程后的常驻进程。
 - [ ] 在未安装开发环境的 Windows 10/11 x64 机器启动 EXE。
 - [ ] 验证首次导入、添加取消/超时/成功、刷新、切换成功/回滚和删除。
@@ -259,7 +259,7 @@ v0.1.0 已发布至 [GitHub Releases](https://github.com/woniu101/CodexAccountMa
 
 ### GitHub Release
 
-- [x] 创建 `v0.1.0` 标签。
+- [x] 创建 `v0.1.0` 与 `v0.1.1` 标签。
 - [x] 上传 `codex-account-manager.exe`。
 - [x] 计算并发布 SHA-256：
 
@@ -270,7 +270,7 @@ Get-FileHash .\src-tauri\target\release\codex-account-manager.exe -Algorithm SHA
 - [x] 发布说明包含系统要求、主要功能、已知限制和升级注意事项。
 - [x] 明确标注未签名便携版，提醒用户只从官方 Releases 下载。
 
-v0.1.1 便携版发布文件：
+[v0.1.1 便携版发布文件](https://github.com/woniu101/CodexAccountManager/releases/tag/v0.1.1)：
 
 - 文件名：`codex-account-manager.exe`
 - 版本：`0.1.1`
