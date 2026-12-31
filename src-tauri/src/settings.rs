@@ -30,14 +30,31 @@ pub fn load_user_settings() -> Result<UserSettings, String> {
 
 pub fn update_user_settings(mut settings: UserSettings) -> Result<UserSettings, String> {
     normalize(&mut settings);
-    set_launch_at_login(settings.launch_at_login)?;
     let mut stored = load()?;
+    if stored.user.launch_at_login != settings.launch_at_login {
+        set_launch_at_login(settings.launch_at_login)?;
+    }
     stored.user = settings.clone();
     save(&stored)?;
     Ok(settings)
 }
 
 fn normalize(settings: &mut UserSettings) {
+    settings.hover_ms = settings.hover_ms.clamp(0, 1500);
+    settings.collapse_ms = settings.collapse_ms.clamp(200, 5000);
+    settings.orb_size = settings.orb_size.clamp(48, 72);
+    settings.opacity = settings.opacity.clamp(40, 100);
+    settings.low_quota = settings.low_quota.min(50);
+    if !matches!(settings.orb_breathing.as_str(), "system" | "on" | "off") {
+        settings.orb_breathing = "system".into();
+    }
+    settings.continuation = settings.continuation.trim().chars().take(500).collect();
+    if !matches!(settings.browser.as_str(), "edge" | "chrome" | "default") {
+        settings.browser = "edge".into();
+    }
+    if settings.browser == "default" {
+        settings.private_login = false;
+    }
     if let Some(minutes) = settings.refresh_interval_minutes.as_mut() {
         *minutes = (*minutes).clamp(1, 60);
     }
@@ -183,6 +200,17 @@ mod tests {
         };
         normalize(&mut manual);
         assert_eq!(manual.refresh_interval_minutes, None);
+    }
+
+    #[test]
+    fn old_settings_inherit_new_defaults_and_ranges_are_safe() {
+        let mut s:UserSettings=serde_json::from_str(r#"{"rememberPosition":false,"browser":"default","opacity":1,"orbSize":1000,"hoverMs":20000}"#).unwrap();
+        normalize(&mut s);
+        assert_eq!(
+            (s.opacity, s.orb_size, s.hover_ms, s.collapse_ms),
+            (40, 72, 1500, 800)
+        );
+        assert!(!s.private_login && !s.remember_position && !s.guardian_paused && !s.pin_panel);
     }
 
     #[test]

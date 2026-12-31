@@ -42,10 +42,20 @@ pub struct DashboardState {
 )]
 pub enum LoginProgress {
     Idle,
-    Waiting { auth_url: String },
-    Duplicate { account: Box<ManagedAccount> },
-    Completed { account: Box<ManagedAccount> },
-    Failed { message: String },
+    Waiting {
+        user_code: Option<String>,
+        verification_url: Option<String>,
+        seconds_left: u64,
+    },
+    Duplicate {
+        account: Box<ManagedAccount>,
+    },
+    Completed {
+        account: Box<ManagedAccount>,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,6 +71,21 @@ pub struct UserSettings {
     pub refresh_interval_minutes: Option<u64>,
     pub launch_at_login: bool,
     pub remember_position: bool,
+    pub browser: String,
+    pub private_login: bool,
+    pub privacy: bool,
+    pub sort_mode: String,
+    pub account_order: Vec<String>,
+    pub hover_ms: u64,
+    pub collapse_ms: u64,
+    pub pin_panel: bool,
+    pub orb_size: u32,
+    pub opacity: u32,
+    pub low_quota: u32,
+    pub guardian_halo: bool,
+    pub orb_breathing: String,
+    pub guardian_paused: bool,
+    pub continuation: String,
 }
 
 impl Default for UserSettings {
@@ -69,6 +94,21 @@ impl Default for UserSettings {
             refresh_interval_minutes: Some(5),
             launch_at_login: false,
             remember_position: true,
+            browser: "edge".into(),
+            private_login: true,
+            privacy: false,
+            sort_mode: "manual".into(),
+            account_order: vec![],
+            hover_ms: 180,
+            collapse_ms: 800,
+            pin_panel: false,
+            orb_size: 72,
+            opacity: 100,
+            low_quota: 10,
+            guardian_halo: true,
+            orb_breathing: "system".into(),
+            guardian_paused: false,
+            continuation: String::new(),
         }
     }
 }
@@ -78,13 +118,16 @@ mod tests {
     use super::{LoginProgress, UserSettings};
 
     #[test]
-    fn login_url_is_serialized_for_the_typescript_client() {
+    fn login_progress_never_exposes_browser_oauth_url() {
         let value = serde_json::to_value(LoginProgress::Waiting {
-            auth_url: "https://example.test/login".to_string(),
+            user_code: None,
+            verification_url: None,
+            seconds_left: 300,
         })
         .expect("serialize login progress");
         assert_eq!(value["status"], "waiting");
-        assert_eq!(value["authUrl"], "https://example.test/login");
+        assert_eq!(value["secondsLeft"], 300);
+        assert!(value.get("authUrl").is_none());
         assert!(value.get("auth_url").is_none());
     }
 
@@ -96,6 +139,8 @@ mod tests {
             "rememberPosition": true
         }))
         .expect("legacy settings");
+        assert!(legacy.guardian_halo);
+        assert_eq!(legacy.orb_breathing, "system");
         assert_eq!(legacy.refresh_interval_minutes, Some(10));
 
         let manual: UserSettings = serde_json::from_value(serde_json::json!({

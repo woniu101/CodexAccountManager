@@ -87,7 +87,8 @@ const menuOpen = ref(false);
 .switch-orb:hover::after { border-color: rgba(154, 123, 255, .74); box-shadow: 0 0 7px rgba(154, 123, 255, .25); }
 .switch-orb.switching {
   transform: none;
-  animation: account-switch-sync 1.35s cubic-bezier(.45, 0, .55, 1) infinite;
+  opacity: calc(.8 + .2 * var(--orb-light));
+  border-color: #67dcff;
 }
 .orb-letter, .orb-swap { position: absolute; inset: 0; z-index: 1; display: grid; place-items: center; font-weight: 680; transition: opacity .16s ease, transform .2s ease; }
 .orb-letter { font-size: 22px; }

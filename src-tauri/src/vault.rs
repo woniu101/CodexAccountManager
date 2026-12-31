@@ -39,8 +39,21 @@ pub fn load_accounts() -> Result<Vec<AccountMeta>, String> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    serde_json::from_slice(&fs::read(path).map_err(display_io("读取账号索引失败"))?)
-        .map_err(|error| format!("账号索引格式错误：{error}"))
+    let mut accounts: Vec<AccountMeta> =
+        serde_json::from_slice(&fs::read(path).map_err(display_io("读取账号索引失败"))?)
+            .map_err(|error| format!("账号索引格式错误：{error}"))?;
+    for meta in &mut accounts {
+        if meta
+            .cached
+            .as_ref()
+            .is_some_and(|cached| cached.id != meta.id)
+        {
+            meta.cached = None;
+            meta.email = "账号信息待核实".to_string();
+            meta.plan_type = None;
+        }
+    }
+    Ok(accounts)
 }
 
 pub fn has_account(account_id: &str) -> Result<bool, String> {
@@ -102,6 +115,7 @@ pub fn import_current_account() -> Result<ManagedAccount, String> {
 }
 
 pub fn store_account(account: &ManagedAccount, auth: &[u8]) -> Result<(), String> {
+    verify_auth_id(auth, &account.id)?;
     let root = app_data_dir()?;
     let folder_name = sanitize_id(&account.id);
     let account_dir = root.join("accounts").join(&folder_name);
@@ -150,7 +164,7 @@ pub fn refresh_all_accounts() -> Result<Vec<ManagedAccount>, String> {
             query_inactive(meta)
         };
 
-        match result {
+        match result.and_then(|account| verify_account(account, &meta.id)) {
             Ok(mut account) => {
                 account.is_active = is_active;
                 account.alias.clone_from(&meta.alias);
@@ -217,7 +231,9 @@ pub fn target_auth(account_id: &str) -> Result<Vec<u8>, String> {
         .ok_or_else(|| "目标账号不存在".to_string())?;
     let encrypted = fs::read(app_data_dir()?.join(&meta.credential_file))
         .map_err(display_io("读取目标账号凭据失败"))?;
-    unprotect(&encrypted)
+    let auth = unprotect(&encrypted)?;
+    verify_auth_id(&auth, account_id)?;
+    Ok(auth)
 }
 
 pub fn save_live_auth_to_vault() -> Result<Option<String>, String> {
@@ -225,8 +241,8 @@ pub fn save_live_auth_to_vault() -> Result<Option<String>, String> {
     if !path.exists() {
         return Ok(None);
     }
-    let account_id = read_account_id(&path)?;
     let auth = fs::read(&path).map_err(display_io("读取当前登录态失败"))?;
+    let account_id = auth_id(&auth)?;
     let mut accounts = load_accounts()?;
     if let Some(meta) = accounts.iter_mut().find(|item| item.id == account_id) {
         let encrypted = protect(&auth)?;
@@ -338,6 +354,7 @@ fn query_inactive(meta: &mut AccountMeta) -> Result<ManagedAccount, String> {
     let encrypted =
         fs::read(root.join(&meta.credential_file)).map_err(display_io("读取账号凭据失败"))?;
     let auth = unprotect(&encrypted)?;
+    verify_auth_id(&auth, &meta.id)?;
     let temporary = root.join("temp").join(Uuid::new_v4().to_string());
     fs::create_dir_all(&temporary).map_err(display_io("创建账号临时目录失败"))?;
     let result = (|| {
@@ -346,8 +363,9 @@ fn query_inactive(meta: &mut AccountMeta) -> Result<ManagedAccount, String> {
             &temporary.join("config.toml"),
             b"cli_auth_credentials_store = \"file\"\n",
         )?;
-        let account = query_home(temporary.clone())?;
+        let account = verify_account(query_home(temporary.clone())?, &meta.id)?;
         if let Ok(updated) = fs::read(temporary.join("auth.json")) {
+            verify_auth_id(&updated, &meta.id)?;
             let encrypted = protect(&updated)?;
             write_and_flush(&root.join(&meta.credential_file), &encrypted)?;
         }
@@ -386,6 +404,7 @@ fn is_credential_error(message: &str) -> bool {
     [
         "未登录",
         "认证",
+        "账号不匹配",
         "unauthorized",
         "authentication",
         "invalid_grant",
@@ -397,12 +416,30 @@ fn is_credential_error(message: &str) -> bool {
 }
 
 fn read_account_id(path: &Path) -> Result<String, String> {
+    auth_id(&fs::read(path).map_err(display_io("读取登录态失败"))?)
+}
+
+fn verify_account(account: ManagedAccount, expected: &str) -> Result<ManagedAccount, String> {
+    if account.id != expected {
+        return Err("账号不匹配，已停止更新该条目，请重新登录".into());
+    }
+    Ok(account)
+}
+
+fn verify_auth_id(auth: &[u8], expected: &str) -> Result<(), String> {
+    if auth_id(auth)? != expected {
+        return Err("凭据与账号不匹配，已阻止写入，请重新登录".into());
+    }
+    Ok(())
+}
+
+fn auth_id(auth: &[u8]) -> Result<String, String> {
     let value: serde_json::Value =
-        serde_json::from_slice(&fs::read(path).map_err(display_io("读取登录态失败"))?)
-            .map_err(|error| format!("登录态格式错误：{error}"))?;
+        serde_json::from_slice(auth).map_err(|error| format!("登录态格式错误：{error}"))?;
     value
         .pointer("/tokens/account_id")
         .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
         .map(str::to_string)
         .ok_or_else(|| "登录态中缺少 account_id".to_string())
 }
@@ -544,6 +581,21 @@ fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::{is_credential_error, protect, unprotect};
+
+    #[test]
+    fn mismatched_refresh_or_credentials_cannot_replace_another_account() {
+        let auth = br#"{"tokens":{"account_id":"B"}}"#;
+        assert!(super::verify_auth_id(auth, "B").is_ok());
+        assert!(super::verify_auth_id(auth, "A").is_err());
+        assert!(super::verify_auth_id(b"{}", "A").is_err());
+        let b = super::ManagedAccount {
+            id: "B".into(),
+            ..Default::default()
+        };
+        assert!(is_credential_error(
+            &super::verify_account(b, "A").unwrap_err()
+        ));
+    }
 
     #[test]
     fn dpapi_round_trip_uses_current_windows_user() {

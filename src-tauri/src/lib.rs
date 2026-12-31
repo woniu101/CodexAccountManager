@@ -1,5 +1,7 @@
 mod app_server;
 mod commands;
+mod guardian;
+mod login;
 mod models;
 mod process_manager;
 mod settings;
@@ -16,8 +18,7 @@ use tauri::{
 pub struct PendingLogin {
     session: AppServerSession,
     home: PathBuf,
-    auth_url: String,
-    login_id: String,
+    auth: login::Authorization,
     started_at: Instant,
     expected_account_id: Option<String>,
     completed_account: Option<models::ManagedAccount>,
@@ -57,6 +58,7 @@ pub fn run() {
                 }
             }
             vault::cleanup_stale_temp_dirs();
+            guardian::start(app.handle().clone());
 
             let menu = tray_menu::build(app.handle(), &[], false)?;
             let tray_handle = app.handle().clone();
@@ -144,8 +146,14 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            guardian::guardian_signal,
+            guardian::guardian_list,
+            guardian::guardian_set,
             commands::load_dashboard,
             commands::import_current_account,
+            login::open_authorization,
+            guardian::guardian_events,
+            commands::rename_account,
             commands::start_add_account,
             commands::poll_add_account,
             commands::confirm_add_account,
@@ -153,6 +161,7 @@ pub fn run() {
             commands::switch_account,
             commands::remove_account,
             commands::set_window_mode,
+            commands::cursor_in_panel,
             commands::get_settings,
             commands::update_settings,
             commands::save_window_position

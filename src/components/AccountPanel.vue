@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import type { LoginProgress, ManagedAccount, UserSettings, WindowPlacement } from "../types/account";
+import type { HaloState } from "../utils/guardianHalo";
 import AccountRow from "./AccountRow.vue";
+import GuardianView from "./GuardianView.vue";
 import SettingsView from "./SettingsView.vue";
 
 const props = defineProps<{
@@ -9,6 +11,9 @@ const props = defineProps<{
   switchingId?: string;
   loading: boolean;
   settingsOpen: boolean;
+  haloState: HaloState;
+  guardianOpen: boolean;
+  expanded: boolean;
   settings: UserSettings;
   savingSettings: boolean;
   settingsSaved: boolean;
@@ -26,6 +31,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   add: [];
   settings: [];
+  guardian: [];
   importCurrent: [];
   switch: [account: ManagedAccount];
   reauth: [account: ManagedAccount];
@@ -63,8 +69,12 @@ const noticeTone = computed(() => {
       >
         <span class="spinner" /> {{ reauthTarget ? "等待重新登录" : "等待授权" }} <em>取消</em>
       </button>
-      <button v-else :class="{ active: !settingsOpen }" @click.stop="emit('add')">
+      <button v-else :class="{ active: !settingsOpen && !guardianOpen }" @click.stop="emit('add')">
         <span class="action-icon">＋</span> 添加账号
+      </button>
+      <button :class="{ active: guardianOpen }" @click.stop="emit('guardian')">
+        <svg class="shield" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2 3 5v4c0 4.4 3.1 7.2 7 9 3.9-1.8 7-4.6 7-9V5L10 2Z M7 9.5l2 2 4-4"/></svg>
+        {{ guardianOpen ? "返回账号" : "任务守护" }}
       </button>
       <button :class="{ active: settingsOpen }" @click.stop="emit('settings')">
         <span class="action-icon gear">⚙</span> 设置
@@ -104,10 +114,14 @@ const noticeTone = computed(() => {
       <span v-else>{{ login.status === 'failed' ? login.message : statusMessage }}</span>
     </div>
 
+    <GuardianView v-if="guardianOpen" class="settings-slot" :expanded="expanded" :settings="settings" @update="emit('updateSettings', $event)" />
     <SettingsView
-      v-if="settingsOpen"
+      v-else-if="settingsOpen"
+      :expanded="expanded"
+      :halo-state="haloState"
       class="settings-slot"
       :settings="settings"
+      :accounts="accounts"
       :saving="savingSettings"
       :refreshing="loading"
       :refresh-status="refreshStatus"
@@ -143,7 +157,7 @@ const noticeTone = computed(() => {
 <style scoped>
 .account-panel { width: 416px; height: 100%; padding-bottom: 80px; overflow: hidden; border-radius: 40px; display: flex; flex-direction: column; }
 .account-panel.opens-down { padding-top: 80px; padding-bottom: 0; }
-.panel-actions { height: 52px; flex: 0 0 52px; display: grid; grid-template-columns: 1fr 1fr; }
+.panel-actions { height: 52px; flex: 0 0 52px; display: grid; grid-template-columns: 1.15fr 1fr 1fr; }
 .account-panel.opens-down .panel-actions { order: 3; border-top: 1px solid rgba(145, 161, 183, .24); }
 .account-panel.opens-down .accounts-body,
 .account-panel.opens-down .settings-slot,
@@ -154,6 +168,7 @@ const noticeTone = computed(() => {
 .panel-actions button:hover, .panel-actions button.active { background: rgba(255, 255, 255, .035); color: #f5f8fc; }
 .panel-actions button.active::after { content: ""; position: absolute; left: 21%; right: 21%; bottom: 0; height: 2px; border-radius: 2px; background: #4dd7ff; opacity: .8; transition: left .2s ease, right .2s ease; }
 .action-icon { display: inline-block; margin-right: 8px; font-size: 20px; font-weight: 350; vertical-align: -1px; }
+.shield { width: 16px; height: 16px; margin-right: 5px; vertical-align: -3px; stroke: currentColor; stroke-width: 1.6; fill: none; stroke-linejoin: round; stroke-linecap: round; }
 .action-icon.gear { font-size: 16px; }
 .panel-actions .login-progress { color: #dce8f5; }
 .panel-actions .login-progress:disabled { cursor: wait; }

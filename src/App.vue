@@ -4,6 +4,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { PhysicalPosition } from "@tauri-apps/api/dpi";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { guardianIndicator, useOrbBreathing, type GuardianSignal } from "./utils/guardianHalo";
+import LoginView from "./components/LoginView.vue";
+import { displayAccount, orderedAccounts } from "./utils/display";
 import AccountPanel from "./components/AccountPanel.vue";
 import HoverSummary from "./components/HoverSummary.vue";
 import QuotaRing from "./components/QuotaRing.vue";
@@ -20,7 +23,10 @@ const surfaceCollapsing = ref(false);
 const surfaceStaged = ref(false);
 const panelRevealing = ref(false);
 const switchStage = ref<string>();
+const loginOpen = ref(false);
+const loginTarget = ref<ManagedAccount>();
 const settingsOpen = ref(false);
+const guardianOpen = ref(false);
 const savingSettings = ref(false);
 const settingsSaved = ref(false);
 const orbSaved = ref(false);
@@ -31,11 +37,17 @@ const settings = ref<UserSettings>({
   refreshIntervalMinutes: 5,
   launchAtLogin: false,
   rememberPosition: true,
+  browser:"edge",privateLogin:true,privacy:false,sortMode:"manual",accountOrder:[],
+  hoverMs:180,collapseMs:800,pinPanel:false,orbSize:72,opacity:100,lowQuota:10,
+  guardianHalo:true,orbBreathing:"system",guardianPaused:false,continuation:"",
 });
 let hoverTimer: number | undefined;
 let surfaceTimer: number | undefined;
 let feedbackTimer: number | undefined;
 let modeTransition = 0;
+let pointerRevision = 0;
+let outsideSince: number | undefined;
+let cursorCheckPending = false;
 let appliedExpandedHeight = 0;
 let refreshTimer: number | undefined;
 let resetCheckTimer: number | undefined;
@@ -56,6 +68,38 @@ let pendingDragPosition: PhysicalPosition | undefined;
 let dragFrame: number | undefined;
 let dragWriteInFlight = false;
 
+const present = (a:ManagedAccount) => displayAccount(a, settings.value.privacy);
+const accounts = computed(() => orderedAccounts(store.accounts,settings.value));
+const lowQuotaLabel = computed(() => {
+  const limit = settings.value.lowQuota;
+  if (!limit) return "";
+  const short = store.current?.fiveHour?.remainingPercent;
+  const week = store.current?.weekly?.remainingPercent;
+  const remaining: string[] = [];
+  if (short !== undefined && short <= limit) remaining.push(`5 小时剩余 ${Math.round(short)}%`);
+  if (week !== undefined && week <= limit) remaining.push(`本周剩余 ${Math.round(week)}%`);
+  return remaining.length ? "低额度提醒 · " + remaining.join("，") : "";
+});
+const stage = ref<HTMLElement>();
+const signal = ref<GuardianSignal>({ watched: 0, waiting: 0, resuming: 0, attention: 0, unavailable: false });
+const indicator = computed(() => guardianIndicator(signal.value, settings.value.guardianPaused, lowQuotaLabel.value));
+useOrbBreathing(stage, () => settings.value.guardianHalo ? indicator.value.seconds : 4, () => settings.value.orbBreathing);
+
+async function connectGuardian() {
+  // Subscribe first. A slow initial snapshot must not replace a newer live update.
+  let received = false;
+  try {
+    unlisteners.push(await listen<GuardianSignal>("guardian-signal", ({ payload }) => {
+      received = true;
+      signal.value = payload;
+    }));
+    const initial = await invoke<GuardianSignal>("guardian_signal");
+    if (!received) signal.value = initial;
+  } catch {
+    if (!received) signal.value.unavailable = true;
+  }
+}
+
 const stageClass = computed(() => [
   `mode-${mode.value}`,
   `opens-${placement.value.horizontal}`,
@@ -67,7 +111,7 @@ const processState = computed<ProcessState>(() => {
   return store.codexRunning ? "running" : "stopped";
 });
 const statusMessage = computed(() => (
-  store.error
+  (settings.value.privacy && store.error ? "操作未完成，请检查账号或连接" : store.error)
   || (store.switchingId ? switchStage.value : undefined)
   || store.notice
   || (!settingsOpen.value ? refreshStatus.value : undefined)
@@ -82,9 +126,10 @@ const hasPanelNotice = computed(() => Boolean(
 ));
 const expandedSurfaceHeight = computed(() => {
   if (pendingSwitch.value || pendingDelete.value) return 224;
-  if (settingsOpen.value) return 342 + (hasPanelNotice.value ? 32 : 0);
+  if (loginOpen.value) return 370;
+  if (guardianOpen.value || settingsOpen.value) return 410;
   if (!store.accounts.length) return 230;
-  const otherRows = Math.min(Math.max(store.accounts.length - 1, 0), 2);
+  const otherRows = Math.min(store.accounts.filter(account => !account.isActive).length, 2);
   return 52 + 80 + 80 * otherRows + (hasPanelNotice.value ? 32 : 0);
 });
 
@@ -99,6 +144,8 @@ async function setMode(nextMode: WindowMode, force = false, refreshPlacement = f
     ) return;
   }
   const transition = ++modeTransition;
+  ++pointerRevision;
+  outsideSince = undefined;
   window.clearTimeout(hoverTimer);
   window.clearTimeout(surfaceTimer);
   surfaceAppearing.value = false;
@@ -152,7 +199,7 @@ async function setMode(nextMode: WindowMode, force = false, refreshPlacement = f
   }
   if (nextMode === "expanded") {
     const cacheAge = Date.now() / 1000 - (store.refreshedAt ?? 0);
-    if (settings.value.refreshIntervalMinutes !== null && cacheAge > 60 && !store.loading) {
+    if (settings.value.refreshIntervalMinutes !== null && cacheAge > 60 && !refreshIsBlocked()) {
       void store.load();
     }
   }
@@ -160,22 +207,55 @@ async function setMode(nextMode: WindowMode, force = false, refreshPlacement = f
 
 function scheduleHover() {
   if (mode.value !== "idle" || dragStart) return;
-  hoverTimer = window.setTimeout(() => void setMode("hover"), 180);
+  window.clearTimeout(hoverTimer);
+  hoverTimer = window.setTimeout(() => {
+    if (mode.value === "idle" && !dragStart) void setMode("hover");
+  }, settings.value.hoverMs);
 }
 function scheduleIdle() {
-  if (mode.value === "idle" || dragStart || pendingSwitch.value || pendingDelete.value) return;
-  const delay = mode.value === "hover" ? 280 : 800;
-  hoverTimer = window.setTimeout(() => {
-    const focused = document.activeElement;
-    if (
-      mode.value === "expanded"
-      && focused instanceof HTMLElement
-      && focused.matches("input, select, textarea")
-    ) return;
-    void setMode("idle");
-  }, delay);
+  window.clearTimeout(hoverTimer);
+  ++pointerRevision;
+  if (mode.value !== "idle") outsideSince ??= performance.now();
 }
+
+// Windows may omit mouseleave on an RDP reconnect or a monitor change.
+// Poll only while visible. Discard results from before a move, click or resize.
+async function checkPointer() {
+  if (cursorCheckPending || mode.value === "idle" || surfaceStaged.value || surfaceCollapsing.value) return;
+  if (dragStart || pendingSwitch.value || pendingDelete.value || (mode.value === "expanded" && settings.value.pinPanel)) {
+    outsideSince = undefined;
+    return;
+  }
+  const revision = pointerRevision;
+  cursorCheckPending = true;
+  try {
+    const inside = await invoke<boolean>("cursor_in_panel");
+    if (revision !== pointerRevision || dragStart || pendingSwitch.value || pendingDelete.value) return;
+    if (inside) {
+      outsideSince = undefined;
+      return;
+    }
+    outsideSince ??= performance.now();
+    const elapsed = performance.now() - outsideSince;
+    if (elapsed < (mode.value === "hover" ? 280 : settings.value.collapseMs)) return;
+    if (mode.value === "expanded" && document.activeElement?.matches("select:open, input[type=number], textarea, .manage input")) return;
+    void setMode("idle");
+  } catch {
+    // Allow a fresh check after Windows is available again.
+    outsideSince = undefined;
+  } finally {
+    cursorCheckPending = false;
+  }
+}
+watch(mode, (next, _previous, cleanup) => {
+  if (next === "idle") return;
+  const timer = window.setInterval(() => void checkPointer(), 200);
+  cleanup(() => window.clearInterval(timer));
+});
+
 function cancelHoverTimer() {
+  ++pointerRevision;
+  outsideSince = undefined;
   window.clearTimeout(hoverTimer);
   if (surfaceCollapsing.value) {
     modeTransition += 1;
@@ -269,19 +349,24 @@ async function endRightDrag(event: PointerEvent) {
   }
 }
 
-async function addAccount() {
-  settingsOpen.value = false;
-  await nextTick();
-  await setMode("expanded", mode.value === "expanded");
-  await store.startAddAccount();
-}
-async function reauthAccount(account: ManagedAccount) {
-  settingsOpen.value = false;
-  await nextTick();
-  await setMode("expanded", mode.value === "expanded");
-  await store.startReauth(account);
+async function showLogin(account?: ManagedAccount) {
+  if (!loginOpen.value) {
+    loginTarget.value = account;
+    loginOpen.value = true;
+    guardianOpen.value = false;
+    settingsOpen.value = false;
+    store.dismissReauth();
+  }
   await nextTick();
   await setMode("expanded", true);
+}
+function addAccount() { return showLogin(); }
+function reauthAccount(account: ManagedAccount) { return showLogin(account); }
+async function closeLogin() {
+  loginOpen.value = false;
+  loginTarget.value = undefined;
+  await nextTick();
+  if (mode.value === "expanded") await setMode("expanded",true);
 }
 async function dismissReauth() {
   store.dismissReauth();
@@ -296,7 +381,14 @@ async function switchReauthenticated(account: ManagedAccount) {
   if (switched) autoRefreshFailures = 0;
   scheduleRefresh();
 }
+async function showGuardian(open = !guardianOpen.value) {
+  settingsOpen.value = false;
+  guardianOpen.value = open;
+  await nextTick();
+  await setMode("expanded", true);
+}
 async function showSettings() {
+  guardianOpen.value = false;
   settingsOpen.value = !settingsOpen.value;
   await nextTick();
   await setMode("expanded", mode.value === "expanded");
@@ -387,7 +479,8 @@ async function refreshAccounts() {
   feedbackTimer = window.setTimeout(() => { refreshStatus.value = undefined; }, 1800);
 }
 async function switchAccount(account: ManagedAccount) {
-  pendingSwitch.value = account;
+  if (loginOpen.value) return;
+  pendingSwitch.value = present(account);
   await nextTick();
   await setMode("expanded", true);
 }
@@ -441,10 +534,11 @@ function handleOrbClick() {
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   try {
-    settings.value = await invoke<UserSettings>("get_settings");
+    Object.assign(settings.value, await invoke<UserSettings>("get_settings"));
   } catch (error) {
     store.error = String(error);
   }
+  void connectGuardian();
   await setMode("idle", true, true);
   await getCurrentWindow().show();
   const initialLoadSucceeded = await store.load();
@@ -455,6 +549,8 @@ onMounted(async () => {
   unlisteners.push(await listen("add-account-requested", () => void addAccount()));
   unlisteners.push(await listen("settings-requested", () => {
     void (async () => {
+      if (loginOpen.value) return;
+      guardianOpen.value = false;
       settingsOpen.value = true;
       await nextTick();
       await setMode("expanded", mode.value === "expanded");
@@ -474,7 +570,7 @@ onMounted(async () => {
     switchStage.value = event.payload;
   }));
 });
-watch([() => store.accounts.length, hasPanelNotice], () => {
+watch([() => store.accounts.length, () => store.current?.id, hasPanelNotice], () => {
   if (mode.value === "expanded" && !settingsOpen.value) {
     void setMode("expanded", true);
   }
@@ -498,8 +594,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main
+  <main ref="stage"
     :class="['stage', ...stageClass, { 'has-modal': pendingSwitch || pendingDelete }]"
+    @mouseenter="cancelHoverTimer"
+    @mouseleave="scheduleIdle"
     @pointerdown="beginRightDrag"
     @pointermove="queueDragPosition"
     @pointerup="endRightDrag"
@@ -519,22 +617,27 @@ onBeforeUnmount(() => {
         },
       ]"
       :style="{ height: `${mode === 'expanded' ? expandedSurfaceHeight : 80}px` }"
-      @mouseenter="cancelHoverTimer"
-      @mouseleave="scheduleIdle"
       @click="mode === 'hover' && setMode('expanded')"
     >
       <HoverSummary
         class="anchor-summary"
-        :account="store.current"
+        :indicator="indicator"
+        :interactive="mode === 'hover' && !loginOpen"
+        @inspect="showGuardian(true)"
+        :account="store.current && present(store.current)"
         :loading="store.loading"
         :horizontal="placement.horizontal"
         @reauth="reauthAccount"
       />
-      <AccountPanel
-        :accounts="store.accounts"
+      <LoginView v-if="loginOpen" :settings="settings" :target="loginTarget" @update="updateSettings" @close="closeLogin" />
+      <AccountPanel v-else
+        :accounts="accounts"
         :switching-id="store.switchingId"
         :loading="store.loading"
         :settings-open="settingsOpen"
+        :halo-state="indicator.state"
+        :guardian-open="guardianOpen"
+        :expanded="mode === 'expanded'"
         :settings="settings"
         :saving-settings="savingSettings"
         :settings-saved="settingsSaved"
@@ -542,14 +645,15 @@ onBeforeUnmount(() => {
         :status-message="statusMessage"
         :status-tone="statusTone"
         :login="store.login"
-        :reauth-target="store.reauthTarget"
-        :reauth-ready="store.reauthReady"
+        :reauth-target="store.reauthTarget && present(store.reauthTarget)"
+        :reauth-ready="store.reauthReady && present(store.reauthReady)"
         :adding-account="store.addingAccount"
         :cancelling-login="store.cancellingLogin"
         :horizontal="placement.horizontal"
         :vertical="placement.vertical"
         @add="addAccount"
         @settings="showSettings"
+        @guardian="showGuardian"
         @import-current="store.importCurrent()"
         @switch="switchAccount"
         @reauth="reauthAccount"
@@ -567,7 +671,7 @@ onBeforeUnmount(() => {
           <div class="confirm-copy">
             <strong id="switch-title">切换 Codex 账号</strong>
             <span>{{ pendingSwitch.alias || pendingSwitch.email }}</span>
-            <small>Codex Desktop 将关闭并重新启动，正在运行的任务可能中断。</small>
+            <small>将重启 Codex，仅开启「切号续跑」的任务会尝试用新账号继续。</small>
           </div>
           <div class="confirm-actions">
             <button class="secondary" @click="closeSwitchConfirm">取消</button>
@@ -593,15 +697,17 @@ onBeforeUnmount(() => {
 
     <button
       class="orb-button persistent-orb"
-      :aria-label="mode === 'expanded' ? '收起 Codex Account Manager' : '打开 Codex Account Manager'"
+      :data-state="indicator.state"
+      :style="mode === 'idle' ? { transform: 'scale(' + settings.orbSize / 72 + ')', opacity: settings.opacity / 100 } : undefined"
+      :aria-label="[(mode === 'expanded' ? '收起' : '打开') + ' Codex Account Manager', indicator.label].filter(Boolean).join('，')"
       @mouseenter="mode === 'idle' ? scheduleHover() : cancelHoverTimer()"
-      @mouseleave="scheduleIdle"
       @click.stop="handleOrbClick"
     >
       <QuotaRing
         :five-hour="store.current?.fiveHour"
         :weekly="store.current?.weekly"
         :process-state="processState"
+        :halo="settings.guardianHalo ? indicator.state : 'idle'"
         :saved="orbSaved"
       />
     </button>

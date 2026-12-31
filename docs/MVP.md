@@ -1,6 +1,6 @@
 # Codex Account Manager — MVP 定义与交付状态
 
-> 当前开发版本：0.1.1
+> 本文记录 v0.1.1 的 MVP 交付情况。当前使用说明见 [README](../README.md)，新版变更见 [v0.2.2 发布说明](RELEASE_NOTES_v0.2.2.md)。
 >
 > 状态：v0.1.1 Windows 便携版已发布
 >

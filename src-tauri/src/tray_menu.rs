@@ -12,6 +12,39 @@ pub fn build<R: Runtime>(
     accounts: &[ManagedAccount],
     window_visible: bool,
 ) -> tauri::Result<Menu<R>> {
+    let settings = crate::settings::load_user_settings().unwrap_or_default();
+    let mut display = accounts.to_vec();
+    let ids = &settings.account_order;
+    match settings.sort_mode.as_str() {
+        "five" | "week" => display.sort_by(|a, b| {
+            let remaining = |a: &ManagedAccount| {
+                (if settings.sort_mode == "five" {
+                    &a.five_hour
+                } else {
+                    &a.weekly
+                })
+                .as_ref()
+                .map_or(-1., |q| q.remaining_percent)
+            };
+            remaining(b).total_cmp(&remaining(a))
+        }),
+        _ => display.sort_by_key(|a| ids.iter().position(|id| *id == a.id).unwrap_or(usize::MAX)),
+    }
+    if settings.privacy {
+        for a in &mut display {
+            a.alias = Some(format!(
+                "账号 · {}",
+                a.id.chars()
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<String>()
+            ));
+        }
+    }
+    let accounts = &display;
     let title = MenuItem::with_id(
         app,
         "tray-title",

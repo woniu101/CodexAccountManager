@@ -111,6 +111,10 @@ impl AppServerSession {
         self.write_message(&json!({ "method": method, "params": params }))
     }
 
+    pub fn stopped(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+
     pub fn take_notification(&mut self, method: &str) -> Option<Value> {
         if let Some(index) = self
             .notifications
@@ -271,6 +275,23 @@ pub fn find_codex_executable() -> Result<PathBuf, String> {
         }
     }
 
+    // Store installs may only expose the bundled CLI to processes started by Codex.
+    // The manager is normally launched from Explorer or the Windows login task.
+    if candidates.is_empty()
+        && let Ok(output) = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        && output.status.success()
+    {
+        let root = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        let cli = root.join(r"app\resources\codex.exe");
+        if root.is_absolute() && cli.is_file() {
+            candidates.push(cli);
+        }
+    }
+
     candidates.sort_by_key(|path| {
         fs::metadata(path)
             .and_then(|metadata| metadata.modified())
@@ -317,7 +338,7 @@ fn parse_quota_window(pool: &Value, window: &Value) -> Option<QuotaWindow> {
     })
 }
 
-fn read_account_id(home: &Path) -> Option<String> {
+pub(crate) fn read_account_id(home: &Path) -> Option<String> {
     let value: Value = serde_json::from_slice(&fs::read(home.join("auth.json")).ok()?).ok()?;
     value
         .pointer("/tokens/account_id")

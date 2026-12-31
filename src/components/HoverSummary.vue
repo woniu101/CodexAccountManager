@@ -6,17 +6,20 @@ import QuotaRows from "./QuotaRows.vue";
 defineProps<{
   account?: ManagedAccount;
   loading: boolean;
+  indicator: { label: string; color: string; state: string };
+  interactive: boolean;
   horizontal: WindowPlacement["horizontal"];
 }>();
 const emit = defineEmits<{
   reauth: [account: ManagedAccount];
+  inspect: [];
 }>();
 </script>
 
 <template>
   <section :class="['summary', `opens-${horizontal}`]">
-    <div v-if="account" class="summary-content">
-      <header>
+    <div class="summary-content" :class="{ detailed: indicator.label }">
+      <header v-if="account">
         <strong>{{ account.alias || account.email }}</strong>
         <span class="plan">{{ planLabel(account.planType) }}</span>
         <button
@@ -33,11 +36,19 @@ const emit = defineEmits<{
           aria-label="账号数据刷新失败"
         >!</span>
       </header>
-      <QuotaRows :five-hour="account.fiveHour" :weekly="account.weekly" />
-    </div>
-    <div v-else class="empty-summary">
-      <strong>{{ loading ? "正在读取 Codex…" : "尚未导入账号" }}</strong>
-      <span>点击打开账号管理器</span>
+      <QuotaRows v-if="account" :five-hour="account.fiveHour" :weekly="account.weekly" />
+      <div v-else class="empty-summary">
+        <strong>{{ loading ? "正在读取 Codex…" : "未识别到当前账号" }}</strong>
+        <span>点击打开账号管理器</span>
+      </div>
+      <component
+        v-if="indicator.label"
+        :is="interactive ? 'button' : 'span'"
+        class="signal-line"
+        :title="interactive ? indicator.label + ' · 点击查看任务守护' : indicator.label"
+        :style="{ '--signal-color': indicator.state === 'idle' ? '#a7b8cc' : indicator.color }"
+        @click="interactive && ($event.stopPropagation(), emit('inspect'))"
+      >{{ indicator.label }}</component>
     </div>
   </section>
 </template>
@@ -53,6 +64,20 @@ const emit = defineEmits<{
 }
 .summary.opens-left { padding: 10px 80px 10px 36px; }
 .summary-content { width: 100%; min-width: 0; display: grid; gap: 7px; }
+.summary-content.detailed { gap: 2px; grid-template-columns: minmax(0, 1fr); }
+.detailed :deep(.quota-rows) { gap: 2px; }
+.detailed .plan { padding-block: 1px; }
+.signal-line {
+  justify-self: start; max-width: 100%; padding: 0; border: 0; background: none;
+  color: #c2d0e1; font-size: 11px; line-height: 15px; text-align: left;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.signal-line::before {
+  content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  margin: 0 7px 1px 5px; background: var(--signal-color); box-shadow: 0 0 4px var(--signal-color);
+}
+button.signal-line { cursor: pointer; }
+button.signal-line:hover { color: #fff; }
 header { display: flex; align-items: center; gap: 6px; min-width: 0; }
 strong { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #f5f8fd; font-size: 13px; }
 .plan { flex: 0 0 auto; border: 1px solid #8565ec; background: #332264; color: #f0eaff; border-radius: 6px; padding: 2px 7px; font-size: 10px; font-weight: 750; }

@@ -1,6 +1,6 @@
 [package]
 name = "codex-account-manager"
-version = "0.1.1"
+version = "0.2.2"
 description = "A lightweight Codex usage monitor and account switcher for Windows"
 authors = ["woniu101"]
 license = "MIT"
@@ -19,6 +19,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }

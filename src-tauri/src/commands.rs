@@ -48,6 +48,7 @@ pub async fn import_current_account(
 #[tauri::command]
 pub async fn start_add_account(
     expected_account_id: Option<String>,
+    device: bool,
     state: State<'_, AppState>,
 ) -> Result<LoginProgress, String> {
     let mut pending = state.pending_login.lock().map_err(|_| "登录状态锁已损坏")?;
@@ -63,43 +64,41 @@ pub async fn start_add_account(
         "cli_auth_credentials_store = \"file\"\n",
     )
     .map_err(|error| format!("写入登录配置失败：{error}"))?;
-    let prepared = (|| -> Result<(AppServerSession, String, String), String> {
+    let prepared = (|| -> Result<(AppServerSession, crate::login::Authorization), String> {
         let mut session = AppServerSession::start(home.clone())?;
         let result = session.request(
             "account/login/start",
-            json!({ "type": "chatgpt", "useHostedLoginSuccessPage": true, "appBrand": "codex" }),
-            Duration::from_secs(12),
+            if device {
+                json!({"type":"chatgptDeviceCode"})
+            } else {
+                json!({ "type": "chatgpt", "useHostedLoginSuccessPage": true, "appBrand": "codex" })
+            },
+            Duration::from_secs(25),
         )?;
-        let auth_url = result
-            .get("authUrl")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("登录接口没有返回 authUrl")?
-            .to_string();
-        let login_id = result
-            .get("loginId")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("登录接口没有返回 loginId")?
-            .to_string();
-        Ok((session, auth_url, login_id))
+        Ok((
+            session,
+            crate::login::Authorization::parse(&result, device)?,
+        ))
     })();
-    let (session, auth_url, login_id) = match prepared {
+    let (session, auth) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             let _ = fs::remove_dir_all(&home);
             return Err(error);
         }
     };
-    *pending = Some(PendingLogin {
+    let next = PendingLogin {
         session,
         home,
-        auth_url: auth_url.clone(),
-        login_id,
+        auth,
         started_at: Instant::now(),
         expected_account_id,
         completed_account: None,
         completed_auth: None,
-    });
-    Ok(LoginProgress::Waiting { auth_url })
+    };
+    let progress = next.progress();
+    *pending = Some(next);
+    Ok(progress)
 }
 
 #[tauri::command]
@@ -108,56 +107,62 @@ pub async fn poll_add_account(state: State<'_, AppState>) -> Result<LoginProgres
     let Some(pending) = guard.as_mut() else {
         return Ok(LoginProgress::Idle);
     };
-    if pending.completed_account.is_none()
-        && pending.started_at.elapsed() >= Duration::from_secs(300)
-    {
-        let _ = pending.session.request(
-            "account/login/cancel",
-            json!({ "loginId": pending.login_id }),
-            Duration::from_secs(3),
-        );
-        let action = if pending.expected_account_id.is_some() {
-            "重新登录"
-        } else {
-            "添加账号"
-        };
-        cleanup_pending(&mut guard);
-        return Ok(LoginProgress::Failed {
-            message: format!("授权等待已超过 5 分钟，请重试{action}"),
-        });
-    }
     if let Some(account) = pending.completed_account.as_ref() {
         return Ok(LoginProgress::Duplicate {
             account: Box::new(account.clone()),
         });
     }
-    let Some(notification) = pending.session.take_notification("account/login/completed") else {
-        return Ok(LoginProgress::Waiting {
-            auth_url: pending.auth_url.clone(),
-        });
-    };
-    let params = notification.get("params").cloned().unwrap_or_default();
-    let notification_id = params.get("loginId").and_then(serde_json::Value::as_str);
-    if notification_id.is_some_and(|id| id != pending.login_id) {
-        return Ok(LoginProgress::Waiting {
-            auth_url: pending.auth_url.clone(),
-        });
+    // Drain completion before applying the timeout, including after WebView suspension.
+    let mut success = false;
+    while let Some(notification) = pending.session.take_notification("account/login/completed") {
+        let params = &notification["params"];
+        if params["loginId"]
+            .as_str()
+            .is_some_and(|id| id != pending.auth.id)
+        {
+            continue;
+        }
+        if params["success"].as_bool() != Some(true) {
+            cleanup_pending(&mut guard);
+            return Ok(LoginProgress::Failed {
+                message: "授权未通过或已过期，请重新发起登录".into(),
+            });
+        }
+        success = true;
+        break;
     }
-    if !params
-        .get("success")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
-        let message = params
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("浏览器授权失败")
-            .to_string();
+    let stopped = pending.session.stopped();
+    let expired = pending.started_at.elapsed() >= pending.auth.timeout();
+    // A fresh per-attempt directory cannot contain a previous login. Require a
+    // complete file and confirm it through account/read before committing anything.
+    let saved = pending.home.join("auth.json").is_file()
+        && crate::app_server::read_account_id(&pending.home).is_some();
+    if !success && !saved {
+        if !stopped && !expired {
+            return Ok(pending.progress());
+        }
+        let message = if stopped {
+            "登录服务已退出，请重新发起授权"
+        } else if pending.auth.code.is_some() {
+            "设备码已超时，请重新获取"
+        } else {
+            "未收到浏览器回调，请重试或改用设备码登录"
+        };
         cleanup_pending(&mut guard);
-        return Ok(LoginProgress::Failed { message });
+        return Ok(LoginProgress::Failed {
+            message: message.into(),
+        });
     }
+    let _operation = state.operation_lock.lock().map_err(|_| "操作锁已损坏")?;
     let completed = (|| -> Result<(ManagedAccount, Vec<u8>, bool), String> {
-        let account = pending.session.query_account()?;
+        let account = if stopped || !success {
+            query_home(pending.home.clone())?
+        } else {
+            pending
+                .session
+                .query_account()
+                .or_else(|_| query_home(pending.home.clone()))?
+        };
         let auth = fs::read(pending.home.join("auth.json"))
             .map_err(|error| format!("读取新账号登录态失败：{error}"))?;
         let duplicate = vault::has_account(&account.id)?;
@@ -175,10 +180,9 @@ pub async fn poll_add_account(state: State<'_, AppState>) -> Result<LoginProgres
         .as_deref()
         .is_some_and(|expected| expected != account.id)
     {
-        let actual = account.alias.as_deref().unwrap_or(&account.email);
         cleanup_pending(&mut guard);
         return Ok(LoginProgress::Failed {
-            message: format!("登录的是 {actual}，与要恢复的账号不一致，请换成目标账号后重试"),
+            message: "登录账号不匹配，请使用原账号重新授权".into(),
         });
     }
     if duplicate {
@@ -215,7 +219,11 @@ pub async fn confirm_add_account(
         .take()
         .ok_or("重复账号信息不存在")?;
     let auth = pending.completed_auth.take().ok_or("重复账号凭据不存在")?;
-    vault::store_account(&account, &auth)?;
+    let _operation = state.operation_lock.lock().map_err(|_| "操作锁已损坏")?;
+    if let Err(message) = vault::store_account(&account, &auth) {
+        cleanup_pending(&mut guard);
+        return Ok(LoginProgress::Failed { message });
+    }
     let result = LoginProgress::Completed {
         account: Box::new(account),
     };
@@ -229,7 +237,7 @@ pub async fn cancel_add_account(state: State<'_, AppState>) -> Result<(), String
     if let Some(pending) = guard.as_mut() {
         let _ = pending.session.request(
             "account/login/cancel",
-            json!({ "loginId": pending.login_id }),
+            json!({ "loginId": pending.auth.id }),
             Duration::from_secs(5),
         );
     }
@@ -251,6 +259,7 @@ pub async fn switch_account(
     vault::validate_target_account(&account_id)?;
     let _ = window.emit("switch-progress", "正在准备目标账号");
     let target = vault::target_auth(&account_id)?;
+    let running = crate::guardian::before_switch()?;
     let _ = window.emit("switch-progress", "正在关闭 Codex Desktop");
     let was_running = process_manager::stop_codex_desktop()?;
     let _ = window.emit("switch-progress", "正在保存当前账号");
@@ -298,6 +307,12 @@ pub async fn switch_account(
         return Err(format!("目标账号验证失败，已恢复原账号：{reason}"));
     }
     vault::clear_switch_journal();
+    crate::guardian::after_switch(
+        window.app_handle(),
+        &account_id,
+        if was_running { running } else { vec![] },
+    )
+    .map_err(|e| format!("账号已切换，但任务守护更新失败：{e}"))?;
     let _ = window.emit("switch-progress", "账号切换完成");
     let dashboard = DashboardState {
         accounts: vault::refresh_all_accounts()?,
@@ -306,6 +321,36 @@ pub async fn switch_account(
     };
     sync_tray_menu(&window, &dashboard);
     Ok(dashboard)
+}
+
+#[tauri::command]
+pub async fn rename_account(
+    account_id: String,
+    alias: String,
+    state: State<'_, AppState>,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    let _guard = state.operation_lock.lock().map_err(|_| "操作锁已损坏")?;
+    let mut accounts = vault::load_accounts()?;
+    let entry = accounts
+        .iter_mut()
+        .find(|m| m.id == account_id)
+        .ok_or("账号不存在")?;
+    let text = alias.trim();
+    if text.chars().count() > 24 || text.chars().any(char::is_control) {
+        return Err("备注最多 24 个字符".into());
+    }
+    entry.alias = (!text.is_empty()).then(|| text.to_string());
+    if let Some(cached) = entry.cached.as_mut() {
+        cached.alias.clone_from(&entry.alias);
+    }
+    vault::save_accounts(&accounts)?;
+    let _ = crate::tray_menu::update(
+        window.app_handle(),
+        &crate::tray_accounts_from_cache(),
+        window.is_visible().unwrap_or(true),
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -352,6 +397,37 @@ fn verify_live_account(account_id: &str) -> Result<(), String> {
             return Err(reason);
         }
         thread::sleep(Duration::from_millis(750));
+    }
+}
+
+// The native window stays 424 x 420 even for the orb. Test the clipped region,
+// not the bounding box or a transient WebView leave event during a resize.
+#[tauri::command]
+pub fn cursor_in_panel(window: WebviewWindow) -> Result<bool, String> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion,
+    };
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    let origin = window.outer_position().map_err(|e| e.to_string())?;
+    let cursor = window.cursor_position().map_err(|e| e.to_string())?;
+    // SAFETY: GetWindowRgn copies the window region into our own temporary
+    // region. This handle is never transferred to the window.
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if region.is_null() {
+            return Err("无法创建检测区域".into());
+        }
+        let valid = GetWindowRgn(hwnd.0, region) != 0;
+        let inside = valid
+            && PtInRegion(
+                region,
+                cursor.x as i32 - origin.x,
+                cursor.y as i32 - origin.y,
+            ) != 0;
+        DeleteObject(region);
+        valid
+            .then_some(inside)
+            .ok_or_else(|| "无法读取悬浮窗区域".into())
     }
 }
 
@@ -629,8 +705,19 @@ pub fn get_settings() -> Result<UserSettings, String> {
 }
 
 #[tauri::command]
-pub fn update_settings(settings: UserSettings) -> Result<UserSettings, String> {
-    crate::settings::update_user_settings(settings)
+pub async fn update_settings(
+    settings: UserSettings,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<UserSettings, String> {
+    let _guard = state.operation_lock.lock().map_err(|_| "操作锁已损坏")?;
+    let saved = crate::settings::update_user_settings(settings)?;
+    let _ = crate::tray_menu::update(
+        window.app_handle(),
+        &crate::tray_accounts_from_cache(),
+        window.is_visible().unwrap_or(true),
+    );
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -672,6 +759,7 @@ fn idle_anchor(
 
 fn cleanup_pending(guard: &mut MutexGuard<'_, Option<PendingLogin>>) {
     if let Some(pending) = guard.take() {
+        drop(pending.session);
         let _ = fs::remove_dir_all(pending.home);
     }
 }

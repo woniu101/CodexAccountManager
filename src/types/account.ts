@@ -28,7 +28,7 @@ export interface DashboardState {
 
 export type LoginProgress =
   | { status: "idle" }
-  | { status: "waiting"; authUrl: string }
+  | { status: "waiting"; userCode?: string; verificationUrl?: string; secondsLeft: number }
   | { status: "duplicate"; account: ManagedAccount }
   | { status: "completed"; account: ManagedAccount }
   | { status: "failed"; message: string };
@@ -44,4 +44,19 @@ export interface UserSettings {
   refreshIntervalMinutes: number | null;
   launchAtLogin: boolean;
   rememberPosition: boolean;
+  browser: "default" | "chrome" | "edge";
+  privateLogin: boolean;
+  privacy: boolean;
+  sortMode: "manual" | "five" | "week";
+  accountOrder: string[];
+  hoverMs: number;
+  collapseMs: number;
+  pinPanel: boolean;
+  orbSize: number;
+  opacity: number;
+  lowQuota: number;
+  guardianHalo: boolean;
+  orbBreathing: "system" | "on" | "off";
+  guardianPaused: boolean;
+  continuation: string;
 }

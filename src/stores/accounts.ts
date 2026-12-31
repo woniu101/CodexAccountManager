@@ -1,6 +1,6 @@
 import { defineStore } from "pinia";
 import { invoke } from "@tauri-apps/api/core";
-import { openUrl } from "@tauri-apps/plugin-opener";
+
 import type { DashboardState, LoginProgress, ManagedAccount } from "../types/account";
 
 let loginTimer: number | undefined;
@@ -17,6 +17,7 @@ export const useAccountStore = defineStore("accounts", {
     loading: false,
     switchingId: undefined as string | undefined,
     addingAccount: false,
+    loginSuccess: 0,
     cancellingLogin: false,
     login: { status: "idle" } as LoginProgress,
     reauthTarget: undefined as ManagedAccount | undefined,
@@ -25,7 +26,7 @@ export const useAccountStore = defineStore("accounts", {
     error: undefined as string | undefined,
   }),
   getters: {
-    current: (state) => state.accounts.find((account) => account.isActive) ?? state.accounts[0],
+    current: (state) => state.accounts.find((account) => account.isActive),
   },
   actions: {
     showNotice(message: string) {
@@ -74,7 +75,7 @@ export const useAccountStore = defineStore("accounts", {
         this.loading = false;
       }
     },
-    async startAddAccount(reauthTarget?: ManagedAccount) {
+    async startAddAccount(reauthTarget: ManagedAccount | undefined, device: boolean, browser: string, privateLogin: boolean) {
       if (this.addingAccount || this.login.status === "waiting") return;
       const generation = ++loginGeneration;
       this.reauthTarget = reauthTarget;
@@ -85,11 +86,11 @@ export const useAccountStore = defineStore("accounts", {
       this.addingAccount = true;
       try {
         this.login = await invoke<LoginProgress>("start_add_account", {
-          expectedAccountId: reauthTarget?.id ?? null,
+          expectedAccountId: reauthTarget?.id ?? null, device,
         });
         if (this.login.status === "waiting") {
           try {
-            await openUrl(this.login.authUrl);
+            if (!device) await invoke("open_authorization", { browser, private: privateLogin });
           } catch (error) {
             await invoke("cancel_add_account");
             throw error;
@@ -110,11 +111,15 @@ export const useAccountStore = defineStore("accounts", {
         const progress = await invoke<LoginProgress>("poll_add_account");
         if (generation !== loginGeneration) return;
         this.login = progress;
-        if (this.login.status === "completed") {
+        if (this.login.status === "idle") {
+          window.clearInterval(loginTimer);
+          this.login = { status: "failed", message: "登录会话已结束，请重试" };
+        } else if (this.login.status === "completed") {
           window.clearInterval(loginTimer);
           await this.load(true);
           this.login = { status: "idle" };
-          this.showNotice(this.reauthTarget ? "登录状态已恢复" : "账号已添加，列表和用量已刷新");
+          this.loginSuccess++;
+          this.showNotice(this.reauthTarget ? "登录状态已恢复" : "账号已添加");
           this.reauthTarget = undefined;
         } else if (this.login.status === "duplicate") {
           window.clearInterval(loginTimer);
@@ -169,6 +174,7 @@ export const useAccountStore = defineStore("accounts", {
             : undefined;
           this.login = { status: "idle" };
           this.reauthTarget = undefined;
+          this.loginSuccess++;
           if (target && updated) {
             this.reauthReady = updated;
           } else {
@@ -182,8 +188,10 @@ export const useAccountStore = defineStore("accounts", {
         this.login = { status: "failed", message: String(error) };
       }
     },
-    async startReauth(account: ManagedAccount) {
-      await this.startAddAccount(account);
+    async rename(accountId: string, alias: string) {
+      await invoke("rename_account", { accountId, alias });
+      const account = this.accounts.find(a => a.id === accountId);
+      if (account) account.alias = alias.trim() || undefined;
     },
     dismissReauth() {
       this.reauthTarget = undefined;
